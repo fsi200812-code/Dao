@@ -1,0 +1,261 @@
+name: Build DaoTelly
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            8
+            17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '7.6.4'
+
+      - name: Create project
+        run: |
+          mkdir -p src/main/java/dao src/main/resources
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  gradlePluginPortal()
+                  mavenCentral()
+                  maven { url 'https://maven.fabricmc.net/' }
+                  maven { url 'https://maven.architectury.dev/' }
+                  maven { url 'https://maven.minecraftforge.net/' }
+                  maven { url 'https://repo.essential.gg/repository/maven-public' }
+              }
+              resolutionStrategy {
+                  eachPlugin {
+                      if (requested.id.id == 'gg.essential.loom') {
+                          useModule("gg.essential:architectury-loom:${requested.version}")
+                      }
+                  }
+              }
+          }
+          rootProject.name = 'DaoTelly'
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          loom.platform=forge
+          org.gradle.jvmargs=-Xmx3g
+          org.gradle.java.installations.fromEnv=JAVA_HOME_8_X64
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'java'
+              id 'gg.essential.loom' version '0.10.0.+'
+              id 'dev.architectury.architectury-pack200' version '0.1.3'
+          }
+          version = '1.0'
+          java { toolchain.languageVersion = JavaLanguageVersion.of(8) }
+          loom {
+              forge { pack200Provider = new dev.architectury.pack200.java.Pack200Adapter() }
+          }
+          repositories { mavenCentral() }
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.8.9'
+              mappings 'de.oceanlabs.mcp:mcp_stable:22-1.8.9'
+              forge 'net.minecraftforge:forge:1.8.9-11.15.1.2318-1.8.9'
+          }
+          tasks.withType(JavaCompile) { options.encoding = 'UTF-8' }
+          EOF
+
+          cat > src/main/resources/mcmod.info <<'EOF'
+          [{"modid":"daotelly","name":"DaoTelly","version":"1.0","mcversion":"1.8.9"}]
+          EOF
+
+          cat > src/main/java/dao/DaoTelly.java <<'EOF'
+          package dao;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.entity.EntityPlayerSP;
+          import net.minecraft.client.settings.KeyBinding;
+          import net.minecraft.item.ItemBlock;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.util.BlockPos;
+          import net.minecraft.util.ChatComponentText;
+          import net.minecraft.util.EnumFacing;
+          import net.minecraft.util.Vec3;
+          import net.minecraftforge.common.MinecraftForge;
+          import net.minecraftforge.fml.client.registry.ClientRegistry;
+          import net.minecraftforge.fml.common.Mod;
+          import net.minecraftforge.fml.common.event.FMLInitializationEvent;
+          import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
+          import net.minecraftforge.fml.common.gameevent.TickEvent;
+          import org.lwjgl.input.Keyboard;
+
+          @Mod(modid = "daotelly", name = "DaoTelly", version = "1.0", clientSideOnly = true)
+          public class DaoTelly {
+              private final Minecraft mc = Minecraft.getMinecraft();
+              private final KeyBinding daoKey = new KeyBinding("Dao Telly", Keyboard.KEY_B, "DaoTelly");
+              private final KeyBinding speedKey = new KeyBinding("Speed Dao Telly", Keyboard.KEY_N, "DaoTelly");
+
+              private int mode = 0; // 0 off, 1 dao, 2 speed
+              private EnumFacing dir;
+              private BlockPos origin;
+              private float baseYaw;
+              private int airTicks;
+              private int cooldown;
+              private boolean blocked;
+              private boolean returning;
+
+              @Mod.EventHandler
+              public void init(FMLInitializationEvent e) {
+                  ClientRegistry.registerKeyBinding(daoKey);
+                  ClientRegistry.registerKeyBinding(speedKey);
+                  MinecraftForge.EVENT_BUS.register(this);
+              }
+
+              @SubscribeEvent
+              public void onTick(TickEvent.ClientTickEvent e) {
+                  if (e.phase != TickEvent.Phase.START) return;
+                  EntityPlayerSP p = mc.thePlayer;
+                  if (p == null || mc.theWorld == null) {
+                      mode = 0;
+                      return;
+                  }
+                  int want = speedKey.isKeyDown() ? 2 : (daoKey.isKeyDown() ? 1 : 0);
+                  if (want == 0) {
+                      if (mode != 0) {
+                          stop(p, "выкл");
+                          returning = true;
+                      }
+                      if (returning) returning = !lookSmooth(p, baseYaw, 10F);
+                      blocked = false;
+                      return;
+                  }
+                  if (blocked) return;
+                  if (!mc.isSingleplayer()) {
+                      blocked = true;
+                      say(p, "Только в одиночной игре");
+                      return;
+                  }
+                  returning = false;
+                  if (want != mode) start(p, want);
+                  if (mode == 0) return;
+
+                  if (mc.currentScreen != null) { stop(p, "меню открыто"); return; }
+                  if (p.posY < origin.getY() + 0.5) { stop(p, "упал"); return; }
+                  ItemStack held = p.inventory.getCurrentItem();
+                  if (held == null || !(held.getItem() instanceof ItemBlock)) { stop(p, "нет блоков в руке"); return; }
+
+                  if (cooldown > 0) cooldown--;
+
+                  if (p.onGround) {
+                      airTicks = 0;
+                      look(p, baseYaw, 10F);
+                      move(true, false, true);
+                      p.setSprinting(true);
+                      return;
+                  }
+
+                  airTicks++;
+                  int turnAt = mode == 1 ? 3 : 2;
+                  int returnAt = mode == 1 ? 10 : 9;
+
+                  if (airTicks < turnAt || airTicks >= returnAt) {
+                      look(p, baseYaw, 10F);
+                      move(true, false, false);
+                  } else {
+                      // смотрим назад и жмём S, чтобы лететь дальше вперёд
+                      look(p, baseYaw + 180F, 75F);
+                      move(false, true, false);
+                  }
+                  if (airTicks >= turnAt) place(p, held);
+              }
+
+              private void place(EntityPlayerSP p, ItemStack held) {
+                  if (cooldown > 0) return;
+                  int k = 0;
+                  while (k < 512 && !mc.theWorld.isAirBlock(origin.offset(dir, k))) k++;
+                  if (k == 0) return;
+                  BlockPos last = origin.offset(dir, k - 1);
+
+                  double faceX = last.getX() + 0.5 + dir.getFrontOffsetX() * 0.5;
+                  double faceZ = last.getZ() + 0.5 + dir.getFrontOffsetZ() * 0.5;
+                  double past = (p.posX - faceX) * dir.getFrontOffsetX()
+                          + (p.posZ - faceZ) * dir.getFrontOffsetZ();
+                  // грань видно только когда мы уже за ней
+                  if (past <= 0.05) return;
+
+                  Vec3 hit = new Vec3(faceX, last.getY() + 0.5, faceZ);
+                  if (hit.distanceTo(p.getPositionEyes(1F)) > 4.5) return;
+
+                  if (mc.playerController.onPlayerRightClick(p, mc.theWorld, held, last, dir, hit)) {
+                      p.swingItem();
+                      cooldown = mode == 1 ? 2 : 1;
+                  }
+              }
+
+              private void start(EntityPlayerSP p, int newMode) {
+                  if (mode == 0) {
+                      BlockPos under = new BlockPos(p.posX, p.posY - 0.5, p.posZ);
+                      if (!p.onGround || mc.theWorld.isAirBlock(under)) {
+                          blocked = true;
+                          say(p, "Встань на блок");
+                          return;
+                      }
+                      origin = under;
+                      dir = EnumFacing.fromAngle(p.rotationYaw);
+                      baseYaw = dir.getHorizontalIndex() * 90F;
+                      airTicks = 0;
+                      cooldown = 0;
+                  }
+                  mode = newMode;
+                  say(p, newMode == 1 ? "Dao Telly" : "Speed Dao Telly");
+              }
+
+              private void stop(EntityPlayerSP p, String why) {
+                  mode = 0;
+                  blocked = true;
+                  move(false, false, false);
+                  KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), false);
+                  p.setSprinting(false);
+                  say(p, why);
+              }
+
+              private void move(boolean forward, boolean back, boolean jump) {
+                  KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), forward);
+                  KeyBinding.setKeyBindState(mc.gameSettings.keyBindBack.getKeyCode(), back);
+                  KeyBinding.setKeyBindState(mc.gameSettings.keyBindSprint.getKeyCode(), forward);
+                  KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), jump);
+              }
+
+              private void look(EntityPlayerSP p, float yaw, float pitch) {
+                  float diff = net.minecraft.util.MathHelper.wrapAngleTo180_float(yaw - p.rotationYaw);
+                  p.rotationYaw += diff;
+                  p.rotationPitch = pitch;
+              }
+
+              // плавный поворот, true когда уже смотрим куда надо
+              private boolean lookSmooth(EntityPlayerSP p, float yaw, float pitch) {
+                  float dy = net.minecraft.util.MathHelper.wrapAngleTo180_float(yaw - p.rotationYaw);
+                  float dp = pitch - p.rotationPitch;
+                  p.rotationYaw += Math.max(-40F, Math.min(40F, dy * 0.5F));
+                  p.rotationPitch += Math.max(-20F, Math.min(20F, dp * 0.5F));
+                  return Math.abs(dy) < 1F && Math.abs(dp) < 1F;
+              }
+
+              private void say(EntityPlayerSP p, String text) {
+                  p.addChatMessage(new ChatComponentText("\u00a78[\u00a7bDaoTelly\u00a78] \u00a7f" + text));
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle build --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DaoTelly
+          path: build/libs/*.jar
